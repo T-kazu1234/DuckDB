@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>DuckDB Media Viewer Pro - Table List</title>
+    <style>
+        :root { --thumb-size: 100px; }
+        body { font-family: sans-serif; margin: 0; display: flex; flex-direction: column; height: 100vh; background: #f0f2f5; color: #333; }
+        
+        /* 上部パネル */
+        .panel { background: white; padding: 15px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); z-index: 10; display: grid; grid-template-columns: 250px 1fr; gap: 15px; }
+        
+        /* 左側：ファイル管理 */
+        .file-manager { border-right: 1px solid #eee; padding-right: 15px; }
+        #drop-zone { border: 2px dashed #007bff; padding: 10px; text-align: center; color: #007bff; cursor: pointer; border-radius: 4px; font-size: 12px; margin-bottom: 10px; }
+        #table-list { list-style: none; padding: 0; margin: 0; max-height: 120px; overflow-y: auto; }
+        .table-item { background: #e7f3ff; margin-bottom: 4px; padding: 4px 8px; border-radius: 4px; font-size: 12px; cursor: pointer; display: flex; justify-content: space-between; }
+        .table-item:hover { background: #d0e7ff; }
+
+        /* 右側：SQLエディタ */
+        .editor-area { display: flex; flex-direction: column; }
+        #editor { width: 100%; height: 80px; font-family: 'Consolas', monospace; border: 1px solid #ccc; border-radius: 4px; }
+        .controls-row { display: flex; align-items: center; gap: 20px; margin-top: 8px; font-size: 13px; }
+
+        /* テーブル表示エリア */
+        #results-container { overflow: auto; flex-grow: 1; background: white; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { border: 1px solid #eee; padding: 8px; text-align: left; }
+        th { background: #f8f9fa; position: sticky; top: 0; z-index: 5; }
+        
+        .thumb { width: var(--thumb-size); height: var(--thumb-size); object-fit: cover; cursor: zoom-in; border-radius: 4px; }
+
+        /* ライトボックス */
+        #lightbox { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.9); z-index: 1000; justify-content: center; align-items: center; cursor: zoom-out; }
+        #lightbox img, #lightbox video { max-width: 90%; max-height: 90%; }
+    </style>
+</head>
+<body>
+
+    <div class="panel">
+        <div class="file-manager">
+            <div id="drop-zone">CSVをドロップして追加</div>
+            <input type="file" id="file-input" style="display: none;" accept=".csv" multiple>
+            <div style="font-weight: bold; font-size: 12px; margin-bottom: 5px;">読み込み済みテーブル:</div>
+            <div id="table-list"></div>
+        </div>
+
+        <div class="editor-area">
+            <textarea id="editor" placeholder="SQLを入力... (例: SELECT * FROM 'data.csv')"></textarea>
+            <div class="controls-row">
+                <div id="status">DuckDB 準備中...</div>
+                <div>サイズ: <input type="range" id="size-slider" min="50" max="400" value="100"></div>
+            </div>
+        </div>
+    </div>
+
+    <div id="results-container">
+        <table id="results-table"></table>
+    </div>
+
+    <div id="lightbox" onclick="this.style.display='none'"><div id="lightbox-content"></div></div>
+
+    <script type="module">
+        import * as duckdb from 'https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.28.0/+esm';
+
+        const editor = document.getElementById('editor');
+        const table = document.getElementById('results-table');
+        const tableList = document.getElementById('table-list');
+        const status = document.getElementById('status');
+        const sizeSlider = document.getElementById('size-slider');
+        const lightbox = document.getElementById('lightbox');
+        
+        let db, conn;
+        const loadedFiles = new Set();
+
+        async function init() {
+            const bundle = await duckdb.selectBundle(duckdb.getJsDelivrBundles());
+            const worker = new Worker(URL.createObjectURL(new Blob([`importScripts("${bundle.mainWorker}");`], {type: 'text/javascript'})));
+            db = new duckdb.AsyncDuckDB(new duckdb.ConsoleLogger(), worker);
+            await db.instantiate(bundle.mainModule);
+            conn = await db.connect();
+            status.innerText = "✅ 準備完了";
+        }
+
+        async function handleFiles(files) {
+            for (const file of files) {
+                await db.registerFileText(file.name, await file.text());
+                loadedFiles.add(file.name);
+            }
+            updateTableList();
+            runQuery();
+        }
+
+        function updateTableList() {
+            tableList.innerHTML = Array.from(loadedFiles).map(name => `
+                <div class="table-item" onclick="quickSelect('${name}')">
+                    <span>📄 ${name}</span>
+                </div>
+            `).join('');
+        }
+
+        // テーブル名クリックで自動入力
+        window.quickSelect = (name) => {
+            editor.value = `SELECT * FROM "${name}" LIMIT 100;`;
+            runQuery();
+        };
+
+        async function runQuery() {
+            if (!conn || !editor.value.trim()) return;
+            try {
+                const result = await conn.query(editor.value);
+                renderTable(result.toArray().map(r => r.toJSON()));
+                status.innerText = "✅ 実行成功";
+                status.style.color = "green";
+            } catch (e) {
+                status.innerText = "❌ SQLエラー";
+                status.style.color = "red";
+                table.innerHTML = `<tr><td style="color:red">${e.message}</td></tr>`;
+            }
+        }
+
+        function renderTable(data) {
+            if (data.length === 0) { table.innerHTML = ""; return; }
+            const columns = Object.keys(data[0]);
+
+            const formatCell = (value, colName) => {
+                if (value === null || value === undefined || value === "") return "";
+                const valStr = String(value);
+                if (colName.startsWith('text_')) return valStr;
+
+                const isImg = colName.startsWith('img_') || /\.(jpg|jpeg|png|webp|gif|svg)(\?.*)?$/i.test(valStr) || valStr.startsWith('data:image');
+                const isVid = colName.startsWith('vid_') || /\.(mp4|webm|ogg)(\?.*)?$/i.test(valStr) || valStr.startsWith('data:video');
+
+                if (isImg) return `<img src="${valStr}" class="thumb" onclick="window.lightboxShow('${valStr}', 'img')">`;
+                if (isVid) return `<video src="${valStr}" class="thumb" onclick="window.lightboxShow('${valStr}', 'vid')"></video>`;
+                return valStr;
+            };
+
+            table.innerHTML = `
+                <thead><tr>${columns.map(c => `<th>${c}</th>`).join('')}</tr></thead>
+                <tbody>${data.map(row => `<tr>${columns.map(c => `<td>${formatCell(row[c], c)}</td>`).join('')}</tr>`).join('')}</tbody>
+            `;
+        }
+
+        window.lightboxShow = (src, type) => {
+            document.getElementById('lightbox-content').innerHTML = type === 'img' 
+                ? `<img src="${src}">` : `<video src="${src}" controls autoplay></video>`;
+            lightbox.style.display = 'flex';
+        };
+
+        sizeSlider.oninput = (e) => document.documentElement.style.setProperty('--thumb-size', `${e.target.value}px`);
+        document.getElementById('drop-zone').onclick = () => document.getElementById('file-input').click();
+        document.getElementById('file-input').onchange = (e) => handleFiles(e.target.files);
+        editor.oninput = runQuery;
+        document.body.ondragover = (e) => e.preventDefault();
+        document.body.ondrop = (e) => { e.preventDefault(); handleFiles(e.dataTransfer.files); };
+
+        init();
+    </script>
+</body>
+</html>
